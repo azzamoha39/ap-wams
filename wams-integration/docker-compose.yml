@@ -1,0 +1,174 @@
+version: "3.9"
+
+services:
+
+  # ════════════════════════════════════════════════════════
+  #  INFRASTRUCTURE
+  # ════════════════════════════════════════════════════════
+
+  traefik:
+    image: traefik:v3.0
+    container_name: traefik
+    command:
+      - "--api.insecure=true"                        # Enable dashboard (dev only)
+      - "--providers.docker=true"                    # Read labels from containers
+      - "--providers.docker.exposedbydefault=false"  # Only expose labeled services
+      - "--entrypoints.web.address=:80"              # Main HTTP entry point
+      - "--log.level=INFO"
+    ports:
+      - "80:80"       # All traffic goes through here
+      - "8080:8080"   # Traefik dashboard → http://localhost:8080
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"  # Let Traefik read Docker
+    networks:
+      - wams_network
+    depends_on:
+      - consul
+
+  consul:
+    image: consul:1.15
+    container_name: consul
+    command: "agent -dev -client=0.0.0.0 -ui"
+    ports:
+      - "8500:8500"   # Consul UI → http://localhost:8500
+    networks:
+      - wams_network
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: admin
+      RABBITMQ_DEFAULT_PASS: admin
+    ports:
+      - "5672:5672"   # AMQP protocol port (used by Django services)
+      - "15672:15672" # RabbitMQ dashboard → http://localhost:15672
+    networks:
+      - wams_network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ════════════════════════════════════════════════════════
+  #  DJANGO MICROSERVICES
+  # ════════════════════════════════════════════════════════
+
+  auth_service:
+    build: ./Authentication_Service
+    container_name: auth_service
+    environment:
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+    networks:
+      - wams_network
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_started
+    labels:
+      # Tell Traefik to route /api/auth/* to this container
+      - "traefik.enable=true"
+      - "traefik.http.routers.auth.rule=PathPrefix(`/api/auth`)"
+      - "traefik.http.routers.auth.entrypoints=web"
+      - "traefik.http.services.auth.loadbalancer.server.port=8000"
+
+  gallery_service:
+    build: ./GalleryImage_Service
+    container_name: gallery_service
+    environment:
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+      # Services talk to each other by container name inside Docker
+      - AUTH_SERVICE_URL=http://auth_service:8000
+      - AI_SERVICE_URL=http://ai_service:8002
+      - HISTORIQUE_SERVICE_URL=http://historique_service:8003
+    volumes:
+      - gallery_media:/app/media   # Persist uploaded images
+    networks:
+      - wams_network
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_started
+      auth_service:
+        condition: service_started
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.gallery.rule=PathPrefix(`/gallery`)"
+      - "traefik.http.routers.gallery.entrypoints=web"
+      - "traefik.http.services.gallery.loadbalancer.server.port=8001"
+
+  ai_service:
+    build: ./smart_preprocessing_service
+    container_name: ai_service
+    environment:
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+    networks:
+      - wams_network
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_started
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ai.rule=PathPrefix(`/api/analyze`) || PathPrefix(`/api/health`) || PathPrefix(`/api/status`)"
+      - "traefik.http.routers.ai.entrypoints=web"
+      - "traefik.http.services.ai.loadbalancer.server.port=8002"
+
+  historique_service:
+    build: ./Historique_Service
+    container_name: historique_service
+    environment:
+      - RABBITMQ_URL=amqp://admin:admin@rabbitmq:5672/
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
+    networks:
+      - wams_network
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      consul:
+        condition: service_started
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.historique.rule=PathPrefix(`/api/history`)"
+      - "traefik.http.routers.historique.entrypoints=web"
+      - "traefik.http.services.historique.loadbalancer.server.port=8003"
+
+  # ════════════════════════════════════════════════════════
+  #  REACT FRONTEND
+  # ════════════════════════════════════════════════════════
+
+ # frontend:
+  #  build: ./frontend
+ #   container_name: frontend
+ #   networks:
+ #     - wams_network
+ #   depends_on:
+ #     - auth_service
+ #     - gallery_service
+ #   labels:
+ #     - "traefik.enable=true"
+ #     - "traefik.http.routers.frontend.rule=PathPrefix(`/`)"
+ #     - "traefik.http.routers.frontend.entrypoints=web"
+  #    - "traefik.http.services.frontend.loadbalancer.server.port=5173"
+
+# ════════════════════════════════════════════════════════
+#  VOLUMES & NETWORKS
+# ════════════════════════════════════════════════════════
+
+volumes:
+  gallery_media:   # Persists uploaded images across restarts
+
+networks:
+  wams_network:
+    driver: bridge
